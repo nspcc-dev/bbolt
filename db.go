@@ -91,10 +91,14 @@ type DB struct {
 	// Do not change concurrently with calls to Batch.
 	MaxBatchSize int
 
-	// MaxBatchDelay is the maximum delay before a batch starts.
+	// MaxBatchDelay is the maximum delay before a batch is ready to
+	// start. A batch that is ready while another batch runs keeps taking
+	// calls until it can start, unless it is full.
 	// Default value is copied from DefaultMaxBatchDelay in Open.
 	//
-	// If <=0, effectively disables batching.
+	// If <=0, a batch is ready as soon as it is made, so mostly calls
+	// made while another batch runs are combined; see MaxBatchSize to
+	// disable batching.
 	//
 	// Do not change concurrently with calls to Batch.
 	MaxBatchDelay time.Duration
@@ -135,6 +139,10 @@ type DB struct {
 
 	batchMu sync.Mutex
 	batch   *batch
+	// batchRunMu is held by the batch that runs, from before it is
+	// detached until its results are sent. Meanwhile db.batch keeps
+	// taking calls until it is full.
+	batchRunMu sync.Mutex
 
 	rwlock   sync.Mutex   // Allows only one writer at a time.
 	metalock sync.RWMutex // Protects meta page access.
@@ -968,6 +976,7 @@ func (db *DB) Batch(fn func(*Tx) error) error {
 	db.batch.calls = append(db.batch.calls, call{fn: fn, err: errCh})
 	if len(db.batch.calls) >= db.MaxBatchSize {
 		// wake up batch, it's ready to run
+		db.batch.timer.Stop()
 		go db.batch.trigger()
 	}
 	db.batchMu.Unlock()
@@ -999,6 +1008,11 @@ func (b *batch) trigger() {
 // run performs the transactions in the batch and communicates results
 // back to DB.Batch.
 func (b *batch) run() {
+	// Calls made while another batch runs have to wait for it anyway,
+	// so let them join this batch.
+	b.db.batchRunMu.Lock()
+	defer b.db.batchRunMu.Unlock()
+
 	b.db.batchMu.Lock()
 	b.timer.Stop()
 	// Make sure no new work is added to this batch, but don't break
