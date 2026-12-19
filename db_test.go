@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1651,6 +1652,62 @@ func ExampleDB_Begin() {
 	// abby likes red
 	// john likes blue
 	// zephyr likes purple
+}
+
+// Ensure that calls made while a batch runs are combined, even when the
+// delay of their batch is over before it can start.
+func TestDB_BatchWhileRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		size  int // DB.MaxBatchSize
+		delay time.Duration
+		ids   []int // number of the transaction each call is expected in
+	}{
+		{name: "one batch", size: 1000, delay: time.Millisecond, ids: []int{1, 1, 1}},
+		{name: "full batch", size: 2, delay: time.Millisecond, ids: []int{1, 1, 2}},
+		{name: "zero delay", size: 1000, ids: []int{1, 1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := btesting.MustCreateDB(t)
+			db.MaxBatchSize = tc.size
+			db.MaxBatchDelay = tc.delay
+
+			started, release := make(chan struct{}), make(chan struct{})
+			errs := make(chan error, len(tc.ids)+1)
+			go func() {
+				var once sync.Once
+				errs <- db.Batch(func(*bolt.Tx) error {
+					once.Do(func() { close(started) })
+					<-release
+					return nil
+				})
+			}()
+			<-started
+
+			txIDs := make([]int, len(tc.ids))
+			for i := range tc.ids {
+				go func() {
+					errs <- db.Batch(func(tx *bolt.Tx) error {
+						txIDs[i] = tx.ID()
+						return nil
+					})
+				}()
+				// the call gets into a batch, and the delay of that batch passes
+				time.Sleep(50 * time.Millisecond)
+			}
+			close(release)
+			for range len(tc.ids) + 1 {
+				require.NoError(t, <-errs)
+			}
+
+			// which call gets into which batch depends on the order
+			// the calls are scheduled in, the sizes of the batches don't
+			slices.Sort(txIDs)
+			for i := range tc.ids {
+				require.Equal(t, tc.ids[i]-tc.ids[0], txIDs[i]-txIDs[0], "call %d", i)
+			}
+		})
+	}
 }
 
 func BenchmarkDBBatchAutomatic(b *testing.B) {
